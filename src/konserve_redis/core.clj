@@ -4,6 +4,7 @@
             [konserve.impl.defaults :refer [connect-default-store normalize-store-config]]
             [konserve.impl.storage-layout :refer [PBackingStore PBackingBlob PBackingLock
                                                   PMultiWriteBackingStore PMultiReadBackingStore
+                                                  PKeyPageBackingStore PBatchDeleteBackingStore
                                                   PReadMissSafe store-key-not-found-ex
                                                   -delete-store header-size]]
             [konserve.protocols :refer [PConditionalWrite PSelfConditionalWrite]]
@@ -88,6 +89,71 @@
 
 (defn delete [client key]
   (wcar client (car/del key)))
+
+(def ^:const store-marker-key ".konserve-store-metadata")
+
+(defn scan-step
+  "One SCAN step from `cursor` (a Redis cursor string, \"0\" to start).
+   Returns [next-cursor keys]; next-cursor \"0\" means the iteration is complete.
+   COUNT is only a hint: Redis may return more keys, fewer, or none."
+  [client cursor count]
+  (let [[next-cursor ks] (wcar client (car/scan cursor "COUNT" count))]
+    [(str next-cursor) (vec ks)]))
+
+(defn key-page
+  "At most `limit` physical keys, and the cursor to continue from (nil at the end).
+
+   The cursor is the EDN value [scan-cursor pending-keys]. SCAN may return more
+   keys than its COUNT hint, so the surplus is carried in `pending-keys` and
+   emitted by a later page rather than dropped. `scan-cursor` is nil once Redis
+   has completed its iteration (returned \"0\"); the page cursor is nil once that
+   has happened and nothing is pending. At most one SCAN round trip per page, and
+   none while the carried surplus fills a page by itself; empty nonterminal pages
+   are possible.
+
+   SCAN guarantees that every key present for the whole iteration is returned at
+   least once, not exactly once: a key can occur on more than one page (e.g.
+   across a rehash). The marker key is excluded, as in `-keys`."
+  [client cursor limit]
+  (let [[scan-cursor pending] (or cursor ["0" []])
+        pending (vec pending)
+        [scan-cursor pending]
+        (if (and scan-cursor (< (count pending) limit))
+          (let [[next-cursor ks] (scan-step client scan-cursor (- limit (count pending)))]
+            [(when-not (= "0" next-cursor) next-cursor)
+             (into pending
+                   (comp (remove #{store-marker-key})
+                         (remove (set pending)))
+                   (distinct ks))])
+          [scan-cursor pending])
+        ;; Copied out, not `subvec`: a SubVector pins its whole backing vector,
+        ;; so a carry threaded through many pages would retain every key
+        ;; already emitted.
+        page (into [] (take limit) pending)
+        rest-pending (into [] (drop (count page)) pending)]
+    {:keys page
+     :cursor (when (or scan-cursor (seq rest-pending))
+               [scan-cursor rest-pending])}))
+
+(def ^:const batch-delete-chunk
+  "Keys per DEL command in a batch deletion."
+  1000)
+
+(defn batch-delete
+  "Delete `store-keys` with one DEL per chunk of `batch-delete-chunk` keys.
+   Returns {:deleted #{...} :failed {key exception}}. A missing key counts as
+   deleted. A chunk whose command fails is reported in `:failed`, with the
+   exception as diagnostic, and the remaining chunks still run."
+  ([client store-keys] (batch-delete client store-keys batch-delete-chunk))
+  ([client store-keys chunk-size]
+   (reduce (fn [acc chunk]
+             (try
+               (wcar client (apply car/del chunk))
+               (update acc :deleted into chunk)
+               (catch Exception e
+                 (update acc :failed into (map (fn [k] [k e])) chunk))))
+           {:deleted #{} :failed {}}
+           (partition-all chunk-size (distinct store-keys)))))
 
 (defn mget-objects
   "Fetch multiple keys in a single MGET call.
@@ -245,6 +311,12 @@
     (async+sync (:sync? env) *default-sync-translation*
                 ;; not needed (setup externally)
                 (go-try- nil)))
+  (-store-exists? [_ env]
+    ;; konserve 0.9.407 probes this on connect and runs `-create-store` only for
+    ;; a missing store. Ours is a no-op either way; the marker written by
+    ;; `konserve.store/create-store` is what "exists" means here.
+    (async+sync (:sync? env) *default-sync-translation*
+                (go-try- (exists? client store-marker-key))))
   (-sync-store [_ env]
     (if (:sync? env) nil (go-try- nil)))
   (-delete-store [_ env]
@@ -255,7 +327,24 @@
                    (delete client key)))))
   (-keys [_ env]
     (async+sync (:sync? env) *default-sync-translation*
-                (go-try- (remove #{".konserve-store-metadata"} (list-objects client)))))
+                (go-try- (remove #{store-marker-key} (list-objects client)))))
+
+  PKeyPageBackingStore
+  ;; SCAN, not KEYS: bounded work per round trip, and the server is not blocked
+  ;; for the length of the whole keyspace. The store owns the whole database
+  ;; (there is no key prefix), so no MATCH; the marker is excluded as in `-keys`.
+  (-key-page-blobs [_ cursor env]
+    (async+sync (:sync? env) *default-sync-translation*
+                (go-try- (key-page client cursor (:limit env 1000)))))
+
+  PBatchDeleteBackingStore
+  ;; Native rather than konserve's derived path over `-multi-delete-blobs`: that
+  ;; one MGETs every doomed blob in full to learn whether it existed, which a
+  ;; batch deletion does not need (missing counts as deleted), and does so in
+  ;; chunks of 100. This is one DEL per 1000 keys and transfers no values.
+  (-batch-delete-blobs [_ store-keys env]
+    (async+sync (:sync? env) *default-sync-translation*
+                (go-try- (batch-delete client store-keys))))
 
   PMultiWriteBackingStore
   (-multi-write-blobs
@@ -495,8 +584,7 @@
 ;; Multimethod Registration for konserve.store dispatch
 ;; =============================================================================
 
-;; Marker key to identify konserve store existence
-(def ^:const store-marker-key ".konserve-store-metadata")
+;; Marker key to identify konserve store existence: `store-marker-key` above.
 
 (defmethod store/-connect-store :redis
   [{:keys [uri pool ssl-fn] :as config} opts]

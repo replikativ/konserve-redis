@@ -32,7 +32,7 @@ jobs:
       - run:
           name: run compliance tests
           command: |
-            clojure -M:test -e "(require '[clojure.test :as t] 'konserve-redis.core-test)(let [{:keys [fail error]} (t/run-tests 'konserve-redis.core-test)](when (or (pos? fail) (pos? error)) (System/exit 1)))"
+            clojure -M:test -e "(require '[clojure.test :as t] 'konserve-redis.core-test 'konserve-redis.gc-test)(let [{:keys [fail error]} (t/run-tests 'konserve-redis.core-test 'konserve-redis.gc-test)](when (or (pos? fail) (pos? error)) (System/exit 1)))"
 
 workflows:
   build-test-and-deploy:

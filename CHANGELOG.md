@@ -5,6 +5,13 @@ All notable, user-visible changes to konserve-redis are documented here.
 ## Unreleased
 
 ### Added
+- **Paged key listing and native batch deletion for GC sweeps.** The Redis backing
+  implements konserve's `PKeyPageBackingStore` with SCAN, so `konserve.gc/sweep!` and
+  `k/key-page` read keys one bounded page at a time instead of one `KEYS *` over the
+  whole database. Pages hold at most `:limit` keys (default 1000); a key may appear on
+  more than one page, as SCAN allows. It also implements `PBatchDeleteBackingStore`
+  (one `DEL` per 1000 keys, no values transferred), which `k/batch-dissoc` and the
+  sweep use. Requires konserve `0.9.407`+.
 - **Read-miss-safe reads (one GET, no EXISTS probe).** The Redis backing implements
   konserve's `PReadMissSafe` and `-read-header` throws `store-key-not-found-ex` when
   GET returns nil. On a konserve that supports the marker the redundant
@@ -13,5 +20,6 @@ All notable, user-visible changes to konserve-redis are documented here.
 
 ### Changed
 - konserve `0.9.342` → `0.9.354`.
+- konserve `0.9.376` → `0.9.407`.
 - CI now runs the compliance suite (sync + async) against a Redis service container,
   plus a smoke load-check that catches a stale konserve pin; the release is gated on both.
