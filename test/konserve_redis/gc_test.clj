@@ -101,7 +101,11 @@
             _ (raw-put! client (conj present "keep"))
             env {:sync? sync?}
             run #(if sync? (sl/-batch-delete-blobs backing % env) (<!! (sl/-batch-delete-blobs backing % env)))
-            result (run (into present missing))]
+            dels (atom 0)
+            real-del car/del
+            result (with-redefs [car/del (fn [& args] (swap! dels inc) (apply real-del args))]
+                     (run (into present missing)))]
+        (is (= 3 @dels) "2502 keys are three DEL commands of at most 1000")
         (is (= (set (into present missing)) (:deleted result)) "present and missing keys are deleted")
         (is (= {} (:failed result)))
         (is (= #{"keep"} (set (sl/-keys backing {:sync? true}))) "nothing else was touched")))
@@ -121,8 +125,8 @@
             (is (every? #(instance? Exception %) (vals failed)))))
         (is (= #{"f2" "f3"} (set (sl/-keys (:backing st) {:sync? true}))))))
     (testing "an unreachable server: every key failed, none reported deleted"
-      (let [backing (:backing (redis/connect-store {:uri "redis://localhost:1/" :pool :none :ssl-fn :none}
-                                                   :opts {:sync? true}))
+      (let [backing (redis/->RedisStore (redis/redis-client {:uri "redis://localhost:1/" :pool :none :ssl-fn :none})
+                                        (atom {}))
             r (sl/-batch-delete-blobs backing ["x" "y"] {:sync? true})]
         (is (= #{} (:deleted r)))
         (is (= #{"x" "y"} (set (keys (:failed r)))))))))

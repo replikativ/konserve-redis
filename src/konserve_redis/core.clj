@@ -126,8 +126,11 @@
                          (remove (set pending)))
                    (distinct ks))])
           [scan-cursor pending])
-        page (subvec pending 0 (min limit (count pending)))
-        rest-pending (subvec pending (count page))]
+        ;; Copied out, not `subvec`: a SubVector pins its whole backing vector,
+        ;; so a carry threaded through many pages would retain every key
+        ;; already emitted.
+        page (into [] (take limit) pending)
+        rest-pending (into [] (drop (count page)) pending)]
     {:keys page
      :cursor (when (or scan-cursor (seq rest-pending))
                [scan-cursor rest-pending])}))
@@ -308,6 +311,12 @@
     (async+sync (:sync? env) *default-sync-translation*
                 ;; not needed (setup externally)
                 (go-try- nil)))
+  (-store-exists? [_ env]
+    ;; konserve 0.9.407 probes this on connect and runs `-create-store` only for
+    ;; a missing store. Ours is a no-op either way; the marker written by
+    ;; `konserve.store/create-store` is what "exists" means here.
+    (async+sync (:sync? env) *default-sync-translation*
+                (go-try- (exists? client store-marker-key))))
   (-sync-store [_ env]
     (if (:sync? env) nil (go-try- nil)))
   (-delete-store [_ env]
