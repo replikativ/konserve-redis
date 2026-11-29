@@ -101,11 +101,11 @@
             _ (raw-put! client (conj present "keep"))
             env {:sync? sync?}
             run #(if sync? (sl/-batch-delete-blobs backing % env) (<!! (sl/-batch-delete-blobs backing % env)))
-            dels (atom 0)
+            dels (atom [])
             real-del car/del
-            result (with-redefs [car/del (fn [& args] (swap! dels inc) (apply real-del args))]
+            result (with-redefs [car/del (fn [& args] (swap! dels conj (count args)) (apply real-del args))]
                      (run (into present missing)))]
-        (is (= 3 @dels) "2502 keys are three DEL commands of at most 1000")
+        (is (= [1000 1000 502] @dels) "2502 keys are DEL commands of 1000, 1000 and 502")
         (is (= (set (into present missing)) (:deleted result)) "present and missing keys are deleted")
         (is (= {} (:failed result)))
         (is (= #{"keep"} (set (sl/-keys backing {:sync? true}))) "nothing else was touched")))
