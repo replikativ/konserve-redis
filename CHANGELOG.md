@@ -10,7 +10,7 @@ All notable, user-visible changes to konserve-redis are documented here.
   GHSA-r257-vm5v-7wqc), and nippy 3.4.2 pulled aircompressor 0.27
   (CVE-2025-67721). konserve-redis stores konserve's bytes raw, so the stored
   format is unchanged and stores written by 0.1.30 read back as before.
-- konserve 0.9.414, superv.async 0.3.56.
+- konserve 0.9.415, superv.async 0.3.56.
 
 ### Added
 - **Paged key listing and native batch deletion for GC sweeps.** The Redis backing
