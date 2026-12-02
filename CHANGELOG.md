@@ -4,6 +4,14 @@ All notable, user-visible changes to konserve-redis are documented here.
 
 ## Unreleased
 
+### Security
+- **carmine 3.4.1 → 3.8.0**, which brings nippy 3.10.0. nippy before 3.10.0 can run
+  attacker-chosen code when thawing crafted bytes (GHSA-3j76-gphv-mwch,
+  GHSA-r257-vm5v-7wqc), and nippy 3.4.2 pulled aircompressor 0.27
+  (CVE-2025-67721). konserve-redis stores konserve's bytes raw, so the stored
+  format is unchanged and stores written by 0.1.30 read back as before.
+- konserve 0.9.415, superv.async 0.3.56.
+
 ### Added
 - **Paged key listing and native batch deletion for GC sweeps.** The Redis backing
   implements konserve's `PKeyPageBackingStore` with SCAN, so `konserve.gc/sweep!` and
