@@ -5,6 +5,11 @@ All notable, user-visible changes to konserve-redis are documented here.
 ## Unreleased
 
 ### Security
+- Redis accepts `konserve.secret/secret` and `konserve.secret/ref` for `:uri`
+  and `:password`. Plain absolute URI strings and passwords still work.
+  Authentication credentials stay out of Carmine's pool keys, printed stores,
+  and connection diagnostics.
+  Requires konserve's secret credential support (PR #216).
 - **carmine 3.4.1 → 3.8.0**, which brings nippy 3.10.0. nippy before 3.10.0 can run
   attacker-chosen code when thawing crafted bytes (GHSA-3j76-gphv-mwch,
   GHSA-r257-vm5v-7wqc), and nippy 3.4.2 pulled aircompressor 0.27

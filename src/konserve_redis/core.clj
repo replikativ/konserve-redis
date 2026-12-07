@@ -1,6 +1,7 @@
 (ns konserve-redis.core
   "Redis based konserve backend."
   (:require [clojure.core.async :refer [go]]
+            [clojure.string :as str]
             [konserve.impl.defaults :refer [connect-default-store normalize-store-config]]
             [konserve.impl.storage-layout :refer [PBackingStore PBackingBlob PBackingLock
                                                   PMultiWriteBackingStore PMultiReadBackingStore
@@ -8,25 +9,106 @@
                                                   PReadMissSafe store-key-not-found-ex
                                                   -delete-store header-size]]
             [konserve.protocols :refer [PConditionalWrite PSelfConditionalWrite]]
+            [konserve.secret :as secret]
             [konserve.utils :refer [async+sync *default-sync-translation*]]
             [konserve.store :as store]
-            [superv.async :refer [go-try-]]
+            [superv.async :refer [go-try- <?-]]
             [replikativ.logging :as log]
-            [taoensso.carmine :as car :refer [wcar]])
-  (:import [java.io ByteArrayInputStream ByteArrayOutputStream]
+            [taoensso.carmine :as car :refer [wcar]]
+            [taoensso.carmine.connections :as conns])
+  (:import [java.io ByteArrayInputStream ByteArrayOutputStream Closeable]
+           [java.net URI]
            [java.util Arrays]))
 
 #_(set! *warn-on-reflection* 1)
 
 (def ^:const output-stream-buffer-size (* 1024 1024))
 
+(deftype ^:private AuthenticatedPool [^Closeable pool setup]
+  ;; Carmine memoizes its input spec and keys pooled connections by its processed
+  ;; spec. Add the setup function only at checkout so its identity scopes the
+  ;; pooled connections without putting credentials in the spec cache.
+  conns/IConnectionPool
+  (get-conn [_ spec]
+    (try
+      (conns/get-conn pool (-> spec
+                               (dissoc :db)
+                               (assoc ::db (:db spec) :conn-setup-fn setup)))
+      (catch Exception _
+        (throw (ex-info "Could not open Redis connection." {:type ::connect-failed})))))
+  (release-conn [_ conn] (conns/release-conn pool conn))
+  (release-conn [_ conn error] (conns/release-conn pool conn error))
+  Closeable
+  (close [_] (.close pool)))
+
+(defn- authenticate [username password]
+  (fn [{:keys [spec]}]
+    (let [replies (try
+                    (let [username (secret/reveal username)
+                          password (secret/reveal password)]
+                      (car/with-replies :as-pipeline
+                        (if username
+                          (car/auth username password)
+                          (car/auth password))
+                        (when-let [db (::db spec)]
+                          (car/select (str db)))))
+                    (catch Exception e [e]))]
+      ;; A server reply can contain credentials. The pool may log setup failures.
+      (when (some #(instance? Exception %) replies)
+        (throw (ex-info "Redis authentication or database selection failed."
+                        {:type ::connection-setup-failed}))))))
+
+(defn- uri-userinfo? [uri]
+  (and (or (string? uri) (instance? URI uri))
+       (re-find #"(?i)^(?:[a-z][a-z0-9+.-]*:)?//[^/?#]*@" (str uri))))
+
 (defn redis-client
-  [{:keys [pool ssl-fn uri]}]
-  (merge {:spec (merge {:uri uri}
-                       (when-not (= ssl-fn :none)
-                         {:ssl-fn (or ssl-fn :default)}))}
-         (when-not (= pool :none)
-           {:pool (car/connection-pool (or pool {}))})))
+  [{:keys [pool ssl-fn uri password]}]
+  (try
+    (let [uri (cond
+                (uri-userinfo? uri) (secret/secret (str uri))
+                (instance? URI uri) (str uri)
+                :else uri)
+          {:keys [uri password] :as config} (store/wrap-credentials {:uri uri :password password})
+          ^URI address (some-> (secret/reveal uri) URI.)
+          [username uri-password] (some-> address .getUserInfo (str/split #":" 2))
+          password-value (or (secret/reveal password) (not-empty uri-password))
+          ;; Keep URI options that Carmine uses. Its own URI parser would put
+          ;; userinfo in both the spec cache and the connection pool key.
+          port (when address (.getPort address))
+          db (when-let [[_ db] (some->> address .getPath (re-matches #"/(\d+)$"))]
+               (Integer/parseInt db))
+          ssl-fn (if (= ssl-fn :none)
+                   (when (some-> address .getScheme str/lower-case #{"rediss" "https"})
+                     :default)
+                   (or ssl-fn :default))
+          spec (cond-> {}
+                 address (assoc :host (.getHost address))
+                 (and port (pos? port)) (assoc :port port)
+                 (and db (pos? db)) (assoc :db db)
+                 ssl-fn (assoc :ssl-fn ssl-fn))
+          pool (if (instance? AuthenticatedPool pool) (.-pool ^AuthenticatedPool pool) pool)
+          pool (if (= pool :none) :none (car/connection-pool (or pool {})))
+          credentials (into {} (filter (comp secret/credential? val)) config)]
+      (cond-> {:spec spec
+               :pool (if password-value
+                       (AuthenticatedPool. (if (= pool :none) (conns/conn-pool :none) pool)
+                                           (authenticate (some-> username not-empty secret/secret)
+                                                         (secret/secret password-value)))
+                       pool)}
+        (seq credentials) (assoc ::credentials credentials)))
+    (catch Exception _
+      ;; URI parsing errors can include the full input, even as a cause.
+      (throw (ex-info "Could not configure Redis connection."
+                      {:type ::connection-configuration-failed})))))
+
+(defn- close-client [{:keys [pool]}]
+  (when (instance? Closeable pool)
+    (.close ^Closeable pool)))
+
+(defn- close-owned-client [redis-spec client]
+  (when-not (satisfies? conns/IConnectionPool (:pool redis-spec))
+    (close-client client)))
 
 (defn put-object [client ^String key ^bytes bytes]
   (wcar client (car/set key bytes)))
@@ -378,12 +460,11 @@
                      results)
 
                    ;; Handle any transaction errors
-                   (catch Exception e
-                     (log/warn :konserve.redis/transaction-failed {:message (.getMessage e)})
+                   (catch Exception _
+                     (log/warn :konserve.redis/transaction-failed "Redis transaction failed")
                      (throw (ex-info "Redis transaction failed"
                                      {:type :not-supported
-                                      :reason "Transaction failed"
-                                      :cause e})))))))
+                                      :reason "Transaction failed"})))))))
 
   (-multi-delete-blobs [_ store-keys env]
     (async+sync (:sync? env) *default-sync-translation*
@@ -429,10 +510,10 @@
 (extend-type RedisStore
   PReadMissSafe)
 
-(defn connect-store [redis-spec & {:keys [opts]
-                                   :as params}]
+(defn- connect-client [client {:keys [opts] :as params}]
   (let [complete-opts (merge {:sync? true} opts)
-        backing (RedisStore. (redis-client redis-spec) (atom {}))
+        backing (RedisStore. client (atom {}))
+        params (store/wrap-credentials params)
         config (merge {:opts               complete-opts
                        :config             {:sync-blob? true
                                             :in-place? true
@@ -461,17 +542,50 @@
                               #(merge {:serializer :FressianSerializer} %)))]
     (connect-default-store backing config)))
 
+(defn- open-store [redis-spec {:keys [opts] :as params} mode]
+  (async+sync (get opts :sync? true) *default-sync-translation*
+              (go-try-
+               ;; Konserve's attached identity config strips wrapped URIs and
+               ;; absolute URI strings with userinfo. Other URI forms with
+               ;; userinfo must be wrapped before that config is attached.
+               (when (and mode (uri-userinfo? (:uri redis-spec)))
+                 (throw (ex-info "Wrap the Redis URI string with konserve.secret/secret."
+                                 {:type ::unwrapped-uri})))
+               (let [client (redis-client redis-spec)]
+                 (try
+                   (when mode
+                     (let [marker-exists? (exists? client store-marker-key)]
+                       (case mode
+                         :connect (when-not marker-exists?
+                                    (throw (ex-info "Redis store does not exist." {:type ::store-not-found})))
+                         :create (do
+                                   (when marker-exists?
+                                     (throw (ex-info "Redis store already exists." {:type ::store-already-exists})))
+                                   (put-object client store-marker-key
+                                               (.getBytes (str {:created-at (java.time.Instant/now)})
+                                                          "UTF-8"))))))
+                   (<?- (connect-client client params))
+                   (catch Exception e
+                     (close-owned-client redis-spec client)
+                     (throw e)))))))
+
+(defn connect-store [redis-spec & {:as params}]
+  (open-store redis-spec params nil))
+
 (defn release
   "Must be called after work on database has finished in order to close connection"
   [store env]
-  (when-let [pool (-> store :backing :client :pool)]
-    (async+sync (:sync? env) *default-sync-translation*
-                (go-try- (.close pool)))))
+  (async+sync (:sync? env) *default-sync-translation*
+              (go-try- (close-client (-> store :backing :client)))))
 
 (defn delete-store [redis-spec & {:keys [opts]}]
-  (let [complete-opts (merge {:sync? true} opts)
-        backing (RedisStore. (redis-client redis-spec) (atom {}))]
-    (-delete-store backing complete-opts)))
+  (let [complete-opts (merge {:sync? true} opts)]
+    (async+sync (:sync? complete-opts) *default-sync-translation*
+                (go-try-
+                 (let [client (redis-client redis-spec)]
+                   (try
+                     (<?- (-delete-store (RedisStore. client (atom {})) complete-opts))
+                     (finally (close-owned-client redis-spec client))))))))
 
 (comment
 
@@ -584,50 +698,28 @@
 ;; Multimethod Registration for konserve.store dispatch
 ;; =============================================================================
 
-;; Marker key to identify konserve store existence: `store-marker-key` above.
+(defmethod store/-secret-aware? :redis [_] true)
 
 (defmethod store/-connect-store :redis
-  [{:keys [uri pool ssl-fn] :as config} opts]
-  (async+sync (:sync? opts) *default-sync-translation*
-              (go-try-
-               (let [redis-spec (dissoc config :backend)
-                     client (redis-client redis-spec)
-                     marker-exists (exists? client store-marker-key)]
-                 (when-not marker-exists
-                   (throw (ex-info (str "Redis store does not exist at: " uri)
-                                   {:uri uri :config config})))
-                 (connect-store redis-spec)))))
+  [config opts]
+  (open-store config {:opts (merge {:sync? false} opts)} :connect))
 
 (defmethod store/-create-store :redis
-  [{:keys [uri pool ssl-fn] :as config} opts]
-  (async+sync (:sync? opts) *default-sync-translation*
-              (go-try-
-               (let [redis-spec (dissoc config :backend)
-                     client (redis-client redis-spec)
-                     marker-exists (exists? client store-marker-key)]
-                 (when marker-exists
-                   (throw (ex-info (str "Redis store already exists at: " uri)
-                                   {:uri uri :config config})))
-                 ;; Create marker key with timestamp
-                 (put-object client store-marker-key
-                             (.getBytes (str {:created-at (java.time.Instant/now)})
-                                        "UTF-8"))
-                 (connect-store redis-spec)))))
+  [config opts]
+  (open-store config {:opts (merge {:sync? false} opts)} :create))
 
 (defmethod store/-store-exists? :redis
-  [{:keys [uri] :as config} opts]
+  [config opts]
   (async+sync (:sync? opts) *default-sync-translation*
               (go-try-
-               (let [redis-spec (dissoc config :backend)
-                     client (redis-client redis-spec)]
-                 (exists? client store-marker-key)))))
+               (let [client (redis-client config)]
+                 (try
+                   (exists? client store-marker-key)
+                   (finally (close-owned-client config client)))))))
 
 (defmethod store/-delete-store :redis
-  [{:keys [uri] :as config} opts]
-  (async+sync (:sync? opts) *default-sync-translation*
-              (go-try-
-               (let [redis-spec (dissoc config :backend)]
-                 (delete-store redis-spec)))))
+  [config opts]
+  (delete-store config :opts (merge {:sync? false} opts)))
 
 (defmethod store/-release-store :redis
   [_config store opts]

@@ -1,13 +1,17 @@
 (ns konserve-redis.core-test
   (:require [clojure.test :refer [deftest testing is]]
             [clojure.core.async :refer [<!!]]
+            [clojure.string :as str]
             [konserve.compliance-test :refer [compliance-test
                                               conditional-write-compliance-test]]
             [konserve.core :as k]
             [konserve.impl.storage-layout :as sl]
+            [konserve.secret :as secret]
             [konserve-redis.core :as redis]
-            [konserve.store :as store])
-  (:import [java.util UUID]))
+            [konserve.store :as store]
+            [taoensso.carmine :as car])
+  (:import [java.net URI]
+           [java.util UUID]))
 
 ;; Local Redis configuration (docker-compose up -d)
 (def redis-spec {:uri "redis://localhost:6379/"
@@ -26,6 +30,88 @@
     (let [store (redis/connect-store redis-spec :opts {:sync? true})]
       (is (not (nil? store)))
       (redis/release store {:sync? true}))))
+
+(defn- failure [f]
+  (try (f) nil (catch Exception e e)))
+
+(defn- credential-free? [value credentials]
+  (let [printed (pr-str value)]
+    (not-any? #(str/includes? printed %) credentials)))
+
+(deftest redis-secret-credentials-test
+  (let [opts {:sync? true}
+        admin (redis/redis-client (assoc redis-spec :uri "redis://localhost:6379/15" :pool :none))
+        username (str "konserve-test-" (random-uuid))
+        password (str "credential-" (random-uuid))
+        uri (str "redis://" username ":" password "@localhost:6379/15")
+        spec (assoc redis-spec :backend :redis :uri (secret/secret uri))
+        credentials [username password]
+        key (random-uuid)
+        value {:value 42}]
+    (car/wcar admin (car/redis-call ["ACL" "SETUSER" username "on" (str ">" password) "~*" "+@all"]))
+    (try
+      (testing "a missing store error keeps the connection credentials out of its diagnostics"
+        (let [e (failure #(store/connect-store spec opts))]
+          (is (= ::redis/store-not-found (:type (ex-data e))))
+          (is (true? (credential-free? [(ex-message e) (ex-data e)] credentials)))))
+      (let [st (store/create-store spec opts)]
+        (try
+          (is (identical? (:uri spec) (get-in st [:backing :client ::redis/credentials :uri])))
+          (is (true? (credential-free? st credentials)))
+          (is (redis/exists? admin redis/store-marker-key) "Carmine selects the URI's database after AUTH")
+          (k/assoc st key value opts)
+          (testing "wrapped and plain URI and password configs can read the same store"
+            (let [user-uri (str "redis://" username "@localhost:6379/15")]
+              (doseq [config [(assoc spec :uri (secret/ref (constantly uri)))
+                              (assoc spec :uri uri)
+                              (assoc spec :uri user-uri :password (secret/secret password))
+                              (assoc spec :uri user-uri :password (secret/ref (constantly password)) :pool :none)
+                              (assoc spec :uri user-uri :password password)]]
+                (let [connected (store/connect-store config opts)]
+                  (try
+                    (k/assoc connected key value opts)
+                    (is (= value (k/get connected key nil opts)))
+                    (is (true? (credential-free? connected credentials)))
+                    (finally (store/release-store config connected opts)))))))
+          (testing "an existing store error contains neither the URI username nor the password"
+            (let [e (failure #(store/create-store (assoc spec :uri uri) opts))]
+              (is (= ::redis/store-already-exists (:type (ex-data e))))
+              (is (true? (credential-free? [(ex-message e) (ex-data e)] credentials)))))
+          (testing "a failed authentication cannot reuse the authenticated connection"
+            (let [wrong-password (str password "-wrong")
+                  config (assoc spec
+                                :pool (-> st :backing :client :pool)
+                                :uri (secret/ref (constantly (str/replace uri password wrong-password))))
+                  e (failure #(store/connect-store config opts))]
+              (is (= ::redis/connect-failed (-> e ex-cause ex-data :type)))
+              (is (true? (credential-free? e (conj credentials wrong-password))))
+              (is (= value (k/get st key nil opts)))))
+          (testing "authentication errors may echo the credentials"
+            (let [e (with-redefs [car/auth (fn [& _] (throw (ex-info uri {:uri uri})))]
+                      (failure #(store/connect-store spec opts)))]
+              (is (instance? Exception e))
+              (is (true? (credential-free? e credentials)))))
+          (finally
+            (k/dissoc st key opts)
+            (store/release-store spec st opts)
+            (redis/delete admin redis/store-marker-key))))
+      (finally
+        (car/wcar admin (car/redis-call ["ACL" "DELUSER" username]))))))
+
+(deftest redis-credential-errors-test
+  (let [password "credential-in-malformed-uri"
+        uri (str "redis://test-user:" password "@localhost:invalid port/")
+        spec (assoc redis-spec :backend :redis :uri (secret/secret uri))]
+    (doseq [config [spec (assoc spec :uri uri) (assoc spec :uri (secret/ref (constantly uri)))]]
+      (let [e (<!! (store/connect-store config {:sync? false}))]
+        (is (= ::redis/connection-configuration-failed (:type (ex-data e))))
+        (is (true? (credential-free? [(ex-message e) (ex-data e) e] [password "test-user"])))))
+    (testing "URI forms konserve cannot redact are refused before attaching store config"
+      (let [relative-uri (str "//test-user:" password "@localhost:6379/")]
+        (doseq [value [relative-uri (URI. (str "redis:" relative-uri))]]
+          (let [e (failure #(store/connect-store (assoc spec :uri value) {:sync? true}))]
+            (is (= ::redis/unwrapped-uri (:type (ex-data e))))
+            (is (true? (credential-free? e [password "test-user"])))))))))
 
 (deftest redis-compliance-sync-test
   (let [spec (assoc redis-spec :backend :redis)]
