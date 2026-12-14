@@ -87,6 +87,7 @@
                  (and port (pos? port)) (assoc :port port)
                  (and db (pos? db)) (assoc :db db)
                  ssl-fn (assoc :ssl-fn ssl-fn))
+          borrowed? (satisfies? conns/IConnectionPool pool)
           pool (if (instance? AuthenticatedPool pool) (.-pool ^AuthenticatedPool pool) pool)
           pool (if (= pool :none) :none (car/connection-pool (or pool {})))
           credentials (into {} (filter (comp secret/credential? val)) config)]
@@ -96,19 +97,16 @@
                                            (authenticate (some-> username not-empty secret/secret)
                                                          (secret/secret password-value)))
                        pool)}
+        borrowed? (assoc ::borrowed-pool? true)
         (seq credentials) (assoc ::credentials credentials)))
     (catch Exception _
       ;; URI parsing errors can include the full input, even as a cause.
       (throw (ex-info "Could not configure Redis connection."
                       {:type ::connection-configuration-failed})))))
 
-(defn- close-client [{:keys [pool]}]
-  (when (instance? Closeable pool)
+(defn- close-owned-client [{:keys [pool] :as client}]
+  (when (and (not (::borrowed-pool? client)) (instance? Closeable pool))
     (.close ^Closeable pool)))
-
-(defn- close-owned-client [redis-spec client]
-  (when-not (satisfies? conns/IConnectionPool (:pool redis-spec))
-    (close-client client)))
 
 (defn put-object [client ^String key ^bytes bytes]
   (wcar client (car/set key bytes)))
@@ -566,7 +564,7 @@
                                                           "UTF-8"))))))
                    (<?- (connect-client client params))
                    (catch Exception e
-                     (close-owned-client redis-spec client)
+                     (close-owned-client client)
                      (throw e)))))))
 
 (defn connect-store [redis-spec & {:as params}]
@@ -576,7 +574,7 @@
   "Must be called after work on database has finished in order to close connection"
   [store env]
   (async+sync (:sync? env) *default-sync-translation*
-              (go-try- (close-client (-> store :backing :client)))))
+              (go-try- (close-owned-client (-> store :backing :client)))))
 
 (defn delete-store [redis-spec & {:keys [opts]}]
   (let [complete-opts (merge {:sync? true} opts)]
@@ -585,7 +583,7 @@
                  (let [client (redis-client redis-spec)]
                    (try
                      (<?- (-delete-store (RedisStore. client (atom {})) complete-opts))
-                     (finally (close-owned-client redis-spec client))))))))
+                     (finally (close-owned-client client))))))))
 
 (comment
 
@@ -702,11 +700,11 @@
 
 (defmethod store/-connect-store :redis
   [config opts]
-  (open-store config {:opts (merge {:sync? false} opts)} :connect))
+  (open-store config {:config (:config config) :opts (merge {:sync? false} opts)} :connect))
 
 (defmethod store/-create-store :redis
   [config opts]
-  (open-store config {:opts (merge {:sync? false} opts)} :create))
+  (open-store config {:config (:config config) :opts (merge {:sync? false} opts)} :create))
 
 (defmethod store/-store-exists? :redis
   [config opts]
@@ -715,7 +713,7 @@
                (let [client (redis-client config)]
                  (try
                    (exists? client store-marker-key)
-                   (finally (close-owned-client config client)))))))
+                   (finally (close-owned-client client)))))))
 
 (defmethod store/-delete-store :redis
   [config opts]

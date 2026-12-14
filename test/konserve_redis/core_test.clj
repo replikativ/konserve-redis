@@ -44,7 +44,9 @@
         username (str "konserve-test-" (random-uuid))
         password (str "credential-" (random-uuid))
         uri (str "redis://" username ":" password "@localhost:6379/15")
-        spec (assoc redis-spec :backend :redis :uri (secret/secret uri))
+        encryption-key (secret/secret (apply str (repeat 64 "b")))
+        spec (assoc redis-spec :backend :redis :uri (secret/secret uri)
+                    :config {:encoding {:encryptor {:type :aes-gcm :key encryption-key}}})
         credentials [username password]
         key (random-uuid)
         value {:value 42}]
@@ -60,6 +62,12 @@
           (is (true? (credential-free? st credentials)))
           (is (redis/exists? admin redis/store-marker-key) "Carmine selects the URI's database after AUTH")
           (k/assoc st key value opts)
+          (is (= encryption-key (get-in st [:config :encryptor :key])))
+          (testing "releasing a borrower leaves the original pool open"
+            (let [shared (assoc spec :pool (-> st :backing :client :pool))
+                  borrower (store/connect-store shared opts)]
+              (store/release-store shared borrower opts)
+              (is (= value (k/get st key nil opts)))))
           (testing "wrapped and plain URI and password configs can read the same store"
             (let [user-uri (str "redis://" username "@localhost:6379/15")]
               (doseq [config [(assoc spec :uri (secret/ref (constantly uri)))
@@ -101,7 +109,9 @@
 (deftest redis-credential-errors-test
   (let [password "credential-in-malformed-uri"
         uri (str "redis://test-user:" password "@localhost:invalid port/")
-        spec (assoc redis-spec :backend :redis :uri (secret/secret uri))]
+        encryption-key (secret/secret (apply str (repeat 64 "b")))
+        spec (assoc redis-spec :backend :redis :uri (secret/secret uri)
+                    :config {:encoding {:encryptor {:type :aes-gcm :key encryption-key}}})]
     (doseq [config [spec (assoc spec :uri uri) (assoc spec :uri (secret/ref (constantly uri)))]]
       (let [e (<!! (store/connect-store config {:sync? false}))]
         (is (= ::redis/connection-configuration-failed (:type (ex-data e))))

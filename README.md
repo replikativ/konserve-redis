@@ -20,7 +20,7 @@ Add to your dependencies:
    :uri "redis://localhost:6379/"
    :id #uuid "550e8400-e29b-41d4-a716-446655440000"
    ;; Optional:
-   :pool {:min-idle 2 :max-idle 8 :max-total 8}  ;; Connection pool config
+   :pool {:min-idle-per-key 2 :max-idle-per-key 8 :max-total 8}  ;; Connection pool config
    :ssl-fn :none})                               ;; Disable SSL for local
 
 (def store (k/create-store config {:sync? true}))
@@ -42,7 +42,7 @@ This backend supports multi-key operations (`multi-assoc`, `multi-get`, `multi-d
 | `multi-get` | MGET | Single round-trip |
 | `multi-dissoc` | DEL | Atomic |
 
-Connection pooling is enabled by default, which is important for concurrent multi-key operations. Use `:pool {:min-idle 0 :max-idle 1 :max-total 1}` for single connection or `:pool :none` to disable.
+Connection pooling is enabled by default, which is important for concurrent multi-key operations. Use `:pool {:min-idle-per-key 0 :max-idle-per-key 1 :max-total 1}` for single connection or `:pool :none` to disable.
 
 ## License
 
