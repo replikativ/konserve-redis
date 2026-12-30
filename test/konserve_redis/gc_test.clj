@@ -125,8 +125,7 @@
             (is (every? #(instance? Exception %) (vals failed)))))
         (is (= #{"f2" "f3"} (set (sl/-keys (:backing st) {:sync? true}))))))
     (testing "an unreachable server: every key failed, none reported deleted"
-      (let [backing (redis/->RedisStore (redis/redis-client {:uri "redis://localhost:1/" :pool :none :ssl-fn :none})
-                                        (atom {}))
+      (let [backing (redis/->RedisStore (redis/redis-client {:uri "redis://localhost:1/" :pool :none :ssl-fn :none}))
             r (sl/-batch-delete-blobs backing ["x" "y"] {:sync? true})]
         (is (= #{} (:deleted r)))
         (is (= #{"x" "y"} (set (keys (:failed r)))))))))
@@ -152,21 +151,14 @@
         _ (doseq [key all-keys] (<? (k/assoc st key {:v key} {:sync? sync?})))
         cutoff (Date. (+ (System/currentTimeMillis) 60000))
         pages (atom 0)
-        batches (atom [])
-        real-page redis/key-page
-        real-delete redis/batch-delete]
+        real-page redis/key-page]
     (with-redefs [k/keys (fn [& _] (throw (ex-info "full listing used" {})))
-                  redis/key-page (fn [& args] (swap! pages inc) (apply real-page args))
-                  redis/batch-delete (fn [client ks & more]
-                                       (swap! batches conj (count ks))
-                                       (apply real-delete client ks more))]
+                  redis/key-page (fn [& args] (swap! pages inc) (apply real-page args))]
       (let [deleted (<? (gc/sweep! st live cutoff 4 {:sync? sync? :page-size 5}))]
         (is (= (set (remove live all-keys)) (set deleted)) "exactly the unreachable keys")
-        (is (>= @pages 8) "40 keys in pages of 5: the sweep paged")
-        (is (seq @batches) "deletion went through the native batch")
-        (is (every? #(<= % 4) @batches) "in batches of at most :batch-size")))
+        (is (>= @pages 8) "40 keys in pages of 5: the sweep paged")))
     (is (= live (set (map :key (<? (k/keys st {:sync? sync?}))))) "the reachable keys survive")))
 
-(deftest sweep-uses-pages-and-batch-delete-test
+(deftest sweep-uses-pages-test
   (testing "sync" (sweep-scenario true))
   (testing "async" (sweep-scenario false)))

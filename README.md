@@ -44,6 +44,10 @@ This backend supports multi-key operations (`multi-assoc`, `multi-get`, `multi-d
 
 Connection pooling is enabled by default, which is important for concurrent multi-key operations. Use `:pool {:min-idle-per-key 0 :max-idle-per-key 1 :max-total 1}` for single connection or `:pool :none` to disable.
 
+### Conditional writes and deletes
+
+`:expected-revision` on `k/assoc`, `k/assoc-in`, `k/update-in` and `k/dissoc` is evaluated by Redis in a Lua script, in one step with the write or the delete, so it holds against every client. `konserve.gc/sweep!` uses the conditional delete: a key that is written again after the sweep listed it is kept. Each such delete is one `GET` and one `EVAL`; the batch `DEL` serves `k/batch-dissoc` and entries without a revision.
+
 ## License
 
 Copyright © 2023-2026 Christian Weilbach, Tom Vaughan

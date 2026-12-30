@@ -18,6 +18,12 @@ All notable, user-visible changes to konserve-redis are documented here.
 - konserve 0.9.415, superv.async 0.3.56.
 
 ### Added
+- **Conditional deletes (`k/dissoc` with `:expected-revision`).** The backing
+  implements konserve's `PConditionalDeleteBackingStore` with a Lua script that
+  compares the stored blob's header and metadata, which hold the revision, and
+  deletes in one step. `konserve.gc/sweep!` uses it: a key rewritten after it was
+  listed is kept, and each key with a revision is deleted on its own (a `GET` and
+  an `EVAL`) instead of in a batch. Requires konserve `0.9.429`.
 - **Paged key listing and native batch deletion for GC sweeps.** The Redis backing
   implements konserve's `PKeyPageBackingStore` with SCAN, so `konserve.gc/sweep!` and
   `k/key-page` read keys one bounded page at a time instead of one `KEYS *` over the
@@ -32,6 +38,9 @@ All notable, user-visible changes to konserve-redis are documented here.
   ops (`update-in` / `assoc-in` / `bassoc`) skip it too. Requires konserve `0.9.354`+.
 
 ### Changed
+- `RedisStore` has no `read-cache` field any more. What a conditional operation
+  read is kept with that operation (konserve's `:fence-cell`), so a rejected write
+  no longer leaves the old value in memory.
 - konserve `0.9.342` → `0.9.354`.
 - konserve `0.9.376` → `0.9.407`.
 - CI now runs the compliance suite (sync + async) against a Redis service container,

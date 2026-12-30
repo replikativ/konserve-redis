@@ -147,10 +147,47 @@
         (try
           (is (= :global (k/conditional-write-domain st))
               "EVAL is atomic against every client of this Redis, not just this host")
+          (is (k/conditional-dissoc? st) "the contract must not pass by refusing deletes")
           (conditional-write-compliance-test st)
           (finally
             (redis/release st {:sync? true})
             (store/delete-store spec {:sync? true})))))))
+
+(deftest redis-conditional-delete-race-test
+  (testing "another writer replaces the key after konserve read it for a conditional
+            delete and before Redis deletes: the newer value survives. konserve's own
+            check has passed by then, so only the condition in the script can refuse."
+    (let [spec (assoc redis-spec :backend :redis :id (UUID/randomUUID))
+          _ (try (store/delete-store spec {:sync? true}) (catch Exception _))
+          st (store/create-store spec {:sync? true})
+          other (store/connect-store spec {:sync? true})
+          delete-object-conditional redis/delete-object-conditional]
+      (try
+        (doseq [sync? [true false]
+                [meanwhile actual] [[#(k/assoc other % {:v :newer} {:sync? true}) nil]
+                                    [#(k/dissoc other % {:sync? true}) k/absent]]
+                :let [key [:contested sync? actual]
+                      delete! (fn [rev]
+                                (try (let [r (k/dissoc st key {:sync? sync? :expected-revision rev})]
+                                       (if sync? r (<!! r)))
+                                     (catch Exception e e)))]]
+          (k/assoc st key {:v :read} {:sync? true})
+          (let [refusal (with-redefs [redis/delete-object-conditional
+                                      (fn [& args]
+                                        (meanwhile key)
+                                        (apply delete-object-conditional args))]
+                          (delete! (k/revision st key {:sync? true})))]
+            (is (= :konserve/revision-mismatch (:type (ex-data refusal))))
+            (is (= actual (:actual (ex-data refusal)))))
+          (when-not actual
+            (is (= {:v :newer} (k/get st key nil {:sync? true})))
+            (is (true? (delete! (k/revision st key {:sync? true})))))
+          (is (false? (k/exists? st key {:sync? true})))
+          (k/assoc st key {:v :again} {:sync? true :expected-revision k/absent})
+          (is (= {:v :again} (k/get st key nil {:sync? true})) "the delete left nothing behind"))
+        (finally
+          (doseq [s [st other]] (redis/release s {:sync? true}))
+          (store/delete-store spec {:sync? true}))))))
 
 (deftest redis-concurrent-fenced-counter-test
   (testing "concurrent increments converge when the caller fences and retries, and

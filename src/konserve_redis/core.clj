@@ -2,10 +2,11 @@
   "Redis based konserve backend."
   (:require [clojure.core.async :refer [go]]
             [clojure.string :as str]
-            [konserve.impl.defaults :refer [connect-default-store normalize-store-config]]
+            [konserve.impl.defaults :refer [absent connect-default-store normalize-store-config]]
             [konserve.impl.storage-layout :refer [PBackingStore PBackingBlob PBackingLock
                                                   PMultiWriteBackingStore PMultiReadBackingStore
                                                   PKeyPageBackingStore PBatchDeleteBackingStore
+                                                  PConditionalDeleteBackingStore
                                                   PReadMissSafe store-key-not-found-ex
                                                   -delete-store header-size]]
             [konserve.protocols :refer [PConditionalWrite PSelfConditionalWrite]]
@@ -18,6 +19,7 @@
             [taoensso.carmine.connections :as conns])
   (:import [java.io ByteArrayInputStream ByteArrayOutputStream Closeable]
            [java.net URI]
+           [java.nio ByteBuffer]
            [java.util Arrays]))
 
 #_(set! *warn-on-reflection* 1)
@@ -153,6 +155,29 @@
                [expected bytes absent-marker])]
     (= 1 (wcar client (apply car/eval cas-script 1 key argv)))))
 
+(def ^:private conditional-delete-script
+  "Delete the key only while its blob still starts with ARGV[1]. Returns 1 when
+   it was deleted, 0 when it holds another blob and -1 when it is gone. Atomic for
+   the same reason as `cas-script`."
+  "if redis.call('EXISTS', KEYS[1]) == 0 then return -1 end
+   if redis.call('GETRANGE', KEYS[1], 0, #ARGV[1] - 1) ~= ARGV[1] then return 0 end
+   return redis.call('DEL', KEYS[1])")
+
+(defn- header-and-meta
+  "The start of a blob, up to the value. It contains the revision, which every
+   write mints anew, so it identifies the blob without sending the value back."
+  ^bytes [^bytes blob]
+  (Arrays/copyOf blob (int (+ header-size (.getInt (ByteBuffer/wrap blob) 4)))))
+
+(defn delete-object-conditional
+  "DEL `key` only if it still holds the blob `expected`. Returns `:deleted`,
+   `:changed` or `:absent`."
+  [client ^String key ^bytes expected]
+  (case (long (wcar client (car/eval conditional-delete-script 1 key (header-and-meta expected))))
+    1  :deleted
+    0  :changed
+    -1 :absent))
+
 (defn exists? [client key]
   (pos? (wcar client (car/exists key))))
 
@@ -275,24 +300,20 @@
                                    ;; write, which is the half no counter can do.
                                    ;; Together they are the compare-and-set.
                                    ;;
-                                   ;; What we read is remembered by `-read-header`
-                                   ;; and looked up here, because `-sync` runs on a
-                                   ;; DIFFERENT blob record than the read did —
-                                   ;; `update-blob` creates its own. No entry means
-                                   ;; no read happened, which for a fenced write is
+                                   ;; What we read is in the operation's
+                                   ;; `:fence-cell`, put there by `-read-header`,
+                                   ;; because `-sync` runs on a DIFFERENT blob
+                                   ;; record than the read did — `update-blob`
+                                   ;; creates its own. An empty cell means no read
+                                   ;; happened, which for a fenced write is
                                    ;; create-if-absent.
-                                   (let [cache (:read-cache store)
-                                         expected (get @cache key ::absent)]
-                                     (try
-                                       (when-not (put-object-conditional (:client store) key bytes expected)
-                                         (throw (ex-info (str "Conditional write rejected: the stored value is not "
-                                                              "the one this write was derived from.")
-                                                         {:type :konserve/revision-mismatch
-                                                          :key key
-                                                          :expected expected-revision})))
-                                       (finally
-                                         ;; Whatever happened, this read is spent.
-                                         (swap! cache dissoc key))))
+                                   (when-not (put-object-conditional (:client store) key bytes
+                                                                     (or @(:fence-cell env) ::absent))
+                                     (throw (ex-info (str "Conditional write rejected: the stored value is not "
+                                                          "the one this write was derived from.")
+                                                     {:type :konserve/revision-mismatch
+                                                      :key key
+                                                      :expected expected-revision})))
                                    (put-object (:client store) key bytes)))
                                (.close baos))
                              (throw (ex-info "Updating a row is only possible if header, meta and value are set."
@@ -312,13 +333,10 @@
                  ;; io-operation's read-first path converts it to the caller's :not-found.
                  (when (nil? @fetched-object)
                    (throw (store-key-not-found-ex key)))
-                 ;; Remember it for a fenced `-sync`, and ONLY for one. The read
-                 ;; that precedes a conditional write carries `:expected-revision`
-                 ;; in its env, so we can tell — caching on every read would hold
-                 ;; the last-read bytes of every key a store ever touched, which
-                 ;; for a datahike-shaped workload is the whole index.
-                 (when (:expected-revision env)
-                   (swap! (:read-cache store) assoc key @fetched-object))
+                 ;; Remember it for a conditional write or delete. konserve puts
+                 ;; the cell into the env of such an operation only, and it lives
+                 ;; as long as that operation.
+                 (some-> (:fence-cell env) (reset! @fetched-object))
                  (Arrays/copyOfRange ^bytes @fetched-object (int 0) (int header-size)))))
   (-read-meta [_ meta-size env]
     (async+sync (:sync? env) *default-sync-translation*
@@ -351,7 +369,7 @@
     (async+sync (:sync? env) *default-sync-translation*
                 (go-try- (swap! data assoc :value blob)))))
 
-(defrecord RedisStore [client read-cache]
+(defrecord RedisStore [client]
   ;; Redis evaluates the comparison — see `cas-script` — so konserve adds no
   ;; mechanism of its own: no sidecar blob, no lock it would take. Declared rather
   ;; than inferred from the domain, since reach and mechanism are separate
@@ -425,6 +443,19 @@
   (-batch-delete-blobs [_ store-keys env]
     (async+sync (:sync? env) *default-sync-translation*
                 (go-try- (batch-delete client store-keys))))
+
+  PConditionalDeleteBackingStore
+  (-delete-blob-if-unchanged [_ store-key env]
+    (async+sync (:sync? env) *default-sync-translation*
+                (go-try-
+                 (let [result (delete-object-conditional client store-key @(:fence-cell env))]
+                   (when-not (= :deleted result)
+                     (throw (ex-info (str "Conditional delete rejected: the stored value is not "
+                                          "the one this delete was derived from.")
+                                     (cond-> {:type :konserve/revision-mismatch
+                                              :key store-key
+                                              :expected (:expected-revision env)}
+                                       (= :absent result) (assoc :actual absent)))))))))
 
   PMultiWriteBackingStore
   (-multi-write-blobs
@@ -510,7 +541,7 @@
 
 (defn- connect-client [client {:keys [opts] :as params}]
   (let [complete-opts (merge {:sync? true} opts)
-        backing (RedisStore. client (atom {}))
+        backing (RedisStore. client)
         params (store/wrap-credentials params)
         config (merge {:opts               complete-opts
                        :config             {:sync-blob? true
@@ -582,7 +613,7 @@
                 (go-try-
                  (let [client (redis-client redis-spec)]
                    (try
-                     (<?- (-delete-store (RedisStore. client (atom {})) complete-opts))
+                     (<?- (-delete-store (RedisStore. client) complete-opts))
                      (finally (close-owned-client client))))))))
 
 (comment
