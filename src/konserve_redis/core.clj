@@ -445,6 +445,7 @@
                 (go-try- (batch-delete client store-keys))))
 
   PConditionalDeleteBackingStore
+  (-conditional-delete? [_] true)
   (-delete-blob-if-unchanged [_ store-key env]
     (async+sync (:sync? env) *default-sync-translation*
                 (go-try-

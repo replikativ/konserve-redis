@@ -23,7 +23,7 @@ All notable, user-visible changes to konserve-redis are documented here.
   compares the stored blob's header and metadata, which hold the revision, and
   deletes in one step. `konserve.gc/sweep!` uses it: a key rewritten after it was
   listed is kept, and each key with a revision is deleted on its own (a `GET` and
-  an `EVAL`) instead of in a batch. Requires konserve `0.9.429`.
+  an `EVAL`) instead of in a batch. Requires konserve `0.9.430`.
 - **Paged key listing and native batch deletion for GC sweeps.** The Redis backing
   implements konserve's `PKeyPageBackingStore` with SCAN, so `konserve.gc/sweep!` and
   `k/key-page` read keys one bounded page at a time instead of one `KEYS *` over the
